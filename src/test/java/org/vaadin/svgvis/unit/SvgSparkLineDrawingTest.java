@@ -7,6 +7,9 @@ import com.vaadin.flow.dom.Element;
 import org.junit.jupiter.api.Test;
 import org.vaadin.svgvis.SvgSparkLine;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -206,6 +209,39 @@ public class SvgSparkLineDrawingTest extends BrowserlessTest {
         assertEquals(List.of("3.1 V"), spans(chart, "sparkline-series-label-3").subList(1, 2),
                 "each series' labels are numbered like its line");
         assertTrue(part(chart, "sparkline-series-4").isPresent());
+    }
+
+    @Test
+    public void timeGridUsesLocalMidnightsAndClipsMarkers() {
+        SvgSparkLine chart = new SvgSparkLine(700, 140);
+        ZoneId zone = ZoneId.of("Europe/Helsinki");
+        LocalDate monday = LocalDate.of(2026, 3, 23);
+        Instant start = monday.atStartOfDay(zone).toInstant();
+        Instant end = monday.plusWeeks(1).atStartOfDay(zone).toInstant();
+        chart.setDayGrid(zone, Locale.ENGLISH);
+        chart.addVerticalMarker(start.plusSeconds(3600), null, "now");
+        chart.addVerticalMarker(end.plusSeconds(3600), null, "outside");
+        chart.setXRange(start, end);
+        chart.setData(new Instant[]{start, end}, new double[]{1, 2});
+        chart.draw();
+
+        assertEquals(6, chart.getElement().getChildren()
+                .filter(e -> e.getClassList().contains("sparkline-day")).count());
+        assertEquals(List.of("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+                labels(chart, "sparkline-day-label"));
+        List<Double> dayWidths = chart.getElement().getChildren()
+                .filter(e -> e.getClassList().contains("sparkline-day-label"))
+                .map(e -> Double.parseDouble(e.getAttribute("data-day-width"))).toList();
+        assertEquals(700.0 * 24 / 167, dayWidths.getFirst(), 1e-6);
+        assertEquals(700.0 * 23 / 167, dayWidths.getLast(), 1e-6);
+        assertEquals(List.of("now"), labels(chart, "sparkline-marker-label"));
+        assertEquals("0.25", part(chart, "sparkline-marker").orElseThrow().getAttribute("stroke-opacity"));
+
+        chart.clearXRange();
+        chart.setData(new Instant[]{start, end}, new double[]{1, 2});
+        chart.draw();
+        assertTrue(part(chart, "sparkline-day").isEmpty());
+        assertTrue(part(chart, "sparkline-marker").isEmpty());
     }
 
     /** The texts of the spans with the class, row by row. */

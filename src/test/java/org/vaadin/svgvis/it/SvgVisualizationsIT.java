@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 
 import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 public class SvgVisualizationsIT {
@@ -98,6 +99,29 @@ public class SvgVisualizationsIT {
         // After click, the text should contain sector information
         page.waitForCondition(() -> !clickInfo.textContent().contains("Click a sector"));
         assertThat(clickInfo).containsText("Sector");
+    }
+
+    @Test
+    public void forecastLinesMeetAndDayLabelsFitTheChart() {
+        page.navigate("http://localhost:" + port + "/svgsparklinetestui");
+        Locator chart = page.locator("#forecast-sparkline");
+        assertThat(chart.locator(".sparkline-day")).hasCount(6);
+        assertThat(chart.locator(".sparkline-day-label:visible")).hasCount(7);
+        assertThat(chart.locator(".sparkline-marker-label")).hasText("now");
+        assertTrue((Boolean) chart.evaluate("""
+            svg => {
+                const readings = svg.querySelector('.sparkline-line');
+                const forecast = svg.querySelector('.sparkline-dashed');
+                const end = readings.getPointAtLength(readings.getTotalLength());
+                const start = forecast.getPointAtLength(0);
+                return Math.hypot(end.x - start.x, end.y - start.y) < 0.1;
+            }
+            """));
+
+        chart.evaluate("svg => { svg.style.width = '90px'; }");
+        assertThat(chart.locator(".sparkline-day-label:visible")).hasCount(0);
+        assertThat(chart.locator(".sparkline-day")).hasCount(6);
+        mopo.assertNoJsErrors();
     }
 
     @Test

@@ -12,6 +12,10 @@ import in.virit.color.RgbColor;
 import org.vaadin.firitin.components.button.VButton;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Locale;
 
 @Route
 public class SvgSparkLineTestUI extends VerticalLayout {
@@ -29,9 +33,32 @@ public class SvgSparkLineTestUI extends VerticalLayout {
         add(createNoSmoothingSparkLine());
         add(createReferenceLineSparkLine());
         add(createFluidWidthSparkLine());
+        add(createForecastSparkLine());
 
         add(crosshairInfo);
         crosshairInfo.setId("crosshair-info");
+    }
+
+    private SvgSparkLine createForecastSparkLine() {
+        SvgSparkLine chart = new SvgSparkLine(700, 140);
+        chart.setId("forecast-sparkline");
+        Instant start = Instant.parse("2026-03-23T00:00:00Z");
+        Instant join = start.plus(3, ChronoUnit.DAYS);
+        chart.setXRange(start, start.plus(7, ChronoUnit.DAYS));
+        chart.setDayGrid(ZoneOffset.UTC, Locale.ENGLISH);
+        chart.addVerticalMarker(join, null, "now");
+
+        var readings = new ArrayList<SvgSparkLine.DataPoint>();
+        var forecast = new ArrayList<SvgSparkLine.DataPoint>();
+        for (int hour = 0; hour <= 72; hour++) {
+            readings.add(SvgSparkLine.DataPoint.of(start.plus(hour, ChronoUnit.HOURS), hour));
+        }
+        for (int hour = 0; hour <= 96; hour++) {
+            forecast.add(SvgSparkLine.DataPoint.of(join.plus(hour, ChronoUnit.HOURS), 72 - hour));
+        }
+        chart.setData(readings);
+        chart.addSeries(forecast, null, SvgSparkLine.LineStyle.DASHED);
+        return chart;
     }
 
     private Div createBasicSparkLine() {

@@ -12,6 +12,9 @@ import org.vaadin.firitin.element.svg.TSpanElement;
 import org.vaadin.firitin.element.svg.TextElement;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.TextStyle;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -48,6 +51,10 @@ public class SvgSparkLine extends VSvg {
     private List<DataPoint> dataPoints = new ArrayList<>();
     private Double fixedXMin = null;
     private Double fixedXMax = null;
+    private boolean timeRange;
+    private ZoneId dayGridZone;
+    private Locale dayGridLocale;
+    private final List<VerticalMarker> verticalMarkers = new ArrayList<>();
     /** Null draws in currentColor, i.e. whatever colour the page gives the text around it. */
     private Color lineColor;
     private Color labelColor;
@@ -142,6 +149,8 @@ public class SvgSparkLine extends VSvg {
      * label means no text is drawn next to the line.
      */
     public record ReferenceLine(double value, Color color, String label) implements java.io.Serializable {}
+
+    private record VerticalMarker(long epochMillis, Color color, String label) implements java.io.Serializable {}
 
     private String title;
     private String unit;
@@ -490,6 +499,33 @@ public class SvgSparkLine extends VSvg {
     }
 
     /**
+     * Adds a persistent vertical marker to the time axis. Markers are drawn
+     * only inside a range set with {@link #setXRange(Instant, Instant)}.
+     * Use {@code null} for the grid colour or to omit the label.
+     */
+    public void addVerticalMarker(Instant time, Color color, String label) {
+        verticalMarkers.add(new VerticalMarker(time.toEpochMilli(), color, label));
+        changed();
+    }
+
+    /** Removes all vertical markers. */
+    public void clearVerticalMarkers() {
+        verticalMarkers.clear();
+        changed();
+    }
+
+    /**
+     * Shows local midnight lines and weekday abbreviations on the time axis.
+     * Requires {@link #setXRange(Instant, Instant)}. Pass a null zone to turn
+     * the grid off. Labels are only visible where they fit.
+     */
+    public void setDayGrid(ZoneId zone, Locale locale) {
+        dayGridLocale = zone != null ? Objects.requireNonNull(locale) : null;
+        dayGridZone = zone;
+        changed();
+    }
+
+    /**
      * Sets a fixed x-axis range. Data points outside this range will still be rendered
      * but may appear beyond the graph boundaries.
      * Set the range before supplying data. With a fixed range, successive series
@@ -500,6 +536,7 @@ public class SvgSparkLine extends VSvg {
     public void setXRange(double min, double max) {
         this.fixedXMin = min;
         this.fixedXMax = max;
+        this.timeRange = false;
     }
 
     /**
@@ -511,6 +548,7 @@ public class SvgSparkLine extends VSvg {
     public void setXRange(Instant start, Instant end) {
         this.fixedXMin = (double) start.toEpochMilli();
         this.fixedXMax = (double) end.toEpochMilli();
+        this.timeRange = true;
     }
 
     /**
@@ -519,6 +557,7 @@ public class SvgSparkLine extends VSvg {
     public void clearXRange() {
         this.fixedXMin = null;
         this.fixedXMax = null;
+        this.timeRange = false;
     }
 
     public void setCrosshairListener(Consumer<Double> listener) {
@@ -592,6 +631,15 @@ public class SvgSparkLine extends VSvg {
                     const x = text.getAttribute('x') || 0;
                     text.style.transformOrigin = x + 'px center';
                     text.style.transform = 'scaleX(' + inverseScaleX + ')';
+                });
+                const edgeLabels = Array.from(svg.querySelectorAll('.sparkline-time-label'),
+                    label => label.getBoundingClientRect());
+                svg.querySelectorAll('.sparkline-day-label').forEach(label => {
+                    const bounds = label.getBoundingClientRect();
+                    const dayWidth = Number(label.getAttribute('data-day-width')) * scaleX;
+                    const fits = bounds.width + 4 <= dayWidth && edgeLabels.every(edge =>
+                        bounds.right + 4 <= edge.left || bounds.left >= edge.right + 4);
+                    label.style.visibility = fits ? 'visible' : 'hidden';
                 });
             }
 
@@ -779,6 +827,13 @@ public class SvgSparkLine extends VSvg {
         getElement().appendChild(minLine);
         getElement().appendChild(maxLine);
 
+        if (timeRange && fixedXMin < fixedXMax) {
+            if (dayGridZone != null) {
+                appendDayGrid(axesColor);
+            }
+            appendVerticalMarkers(axesColor);
+        }
+
         // Draw additional series first (so primary is on top)
         final double finalMin = min;
         final double finalMax = max;
@@ -852,12 +907,14 @@ public class SvgSparkLine extends VSvg {
             TextElement startLabel = axisLabel(filled(new TextElement(0, height + 3 * fontSize, timeScaleStart)
                     .fontSize(fontSize)
                     .textAnchor(TextElement.TextAnchor.START), axesColor));
+            startLabel.getClassList().add("sparkline-time-label");
             getElement().appendChild(startLabel);
         }
         if (timeScaleEnd != null) {
             TextElement endLabel = axisLabel(filled(new TextElement(viewBoxWidth, height + 3 * fontSize, timeScaleEnd)
                     .fontSize(fontSize)
                     .textAnchor(TextElement.TextAnchor.END), axesColor));
+            endLabel.getClassList().add("sparkline-time-label");
             getElement().appendChild(endLabel);
         }
 
@@ -880,6 +937,69 @@ public class SvgSparkLine extends VSvg {
             additionalSeries = new ArrayList<>();
             dataDropped = true;
         }
+    }
+
+    private void appendVerticalMarkers(Color axesColor) {
+        for (VerticalMarker marker : verticalMarkers) {
+            if (marker.epochMillis() < fixedXMin || marker.epochMillis() > fixedXMax) {
+                continue;
+            }
+            double x = timeX(marker.epochMillis());
+            Color color = marker.color() != null ? marker.color() : axesColor;
+            appendVerticalLine(x, color, "sparkline-marker");
+            if (marker.label() != null) {
+                boolean leftHalf = x <= viewBoxWidth / 2.0;
+                TextElement label = axisLabel(filled(new TextElement(round(x), 2 * fontSize, marker.label())
+                        .fontSize(fontSize)
+                        .textAnchor(leftHalf ? TextElement.TextAnchor.START : TextElement.TextAnchor.END), color));
+                label.getClassList().add("sparkline-marker-label");
+                getElement().appendChild(label);
+            }
+        }
+    }
+
+    private void appendDayGrid(Color axesColor) {
+        LocalDate day = Instant.ofEpochMilli(fixedXMin.longValue()).atZone(dayGridZone).toLocalDate();
+        long midnight = midnightMillis(day);
+        while (midnight < fixedXMax) {
+            LocalDate nextDay = day.plusDays(1);
+            long nextMidnight = midnightMillis(nextDay);
+            // A zone transition can skip an entire date.
+            if (nextMidnight > midnight) {
+                if (midnight > fixedXMin) {
+                    appendVerticalLine(timeX(midnight), axesColor, "sparkline-day");
+                }
+                double left = timeX(Math.max(midnight, fixedXMin));
+                double right = timeX(Math.min(nextMidnight, fixedXMax));
+                String weekday = day.getDayOfWeek().getDisplayName(TextStyle.SHORT, dayGridLocale);
+                TextElement label = axisLabel(filled(new TextElement(round((left + right) / 2),
+                        height + 3 * fontSize, weekday).fontSize(fontSize)
+                        .textAnchor(TextElement.TextAnchor.MIDDLE), axesColor));
+                label.getClassList().add("sparkline-day-label");
+                label.setAttribute("data-day-width", String.valueOf(right - left));
+                label.setAttribute("visibility", "hidden");
+                getElement().appendChild(label);
+            }
+            day = nextDay;
+            midnight = nextMidnight;
+        }
+    }
+
+    private long midnightMillis(LocalDate day) {
+        return day.atStartOfDay(dayGridZone).toInstant().toEpochMilli();
+    }
+
+    private double timeX(double epochMillis) {
+        return (epochMillis - fixedXMin) / (fixedXMax - fixedXMin) * viewBoxWidth;
+    }
+
+    private void appendVerticalLine(double x, Color color, String className) {
+        double roundedX = round(x);
+        LineElement line = faint(stroked(new LineElement()
+                .from(roundedX, fontSize)
+                .to(roundedX, height + fontSize), color)
+                .strokeWidth(1), GRID_OPACITY, className);
+        getElement().appendChild(line);
     }
 
     /**
