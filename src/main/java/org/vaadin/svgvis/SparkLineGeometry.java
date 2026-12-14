@@ -23,12 +23,8 @@ final class SparkLineGeometry {
 
     /**
      * Averages the data in about {@code target} buckets of equal x width, each
-     * drawn at its centre: sensor noise becomes a calm curve. The buckets'
-     * centres would leave the ends half a bucket short, and the last bucket mixes
-     * the latest readings with older ones, so a rise took half a bucket to show.
-     * The curve therefore also has a point at the first and at the last reading,
-     * each the average of the readings within half a bucket of it: it reaches the
-     * latest reading and turns with it, still without the noise.
+     * drawn at its centre. Keeps the original first and last points so
+     * consecutive series sharing an endpoint can meet on the chart.
      *
      * @param data   points; x may cover only part of 0–1 with a fixed x range
      * @param target about how many buckets the whole 0–1 range is divided into
@@ -53,32 +49,20 @@ final class SparkLineGeometry {
         double width = range / buckets;
         double[] sums = new double[buckets];
         int[] counts = new int[buckets];
-        double firstSum = 0;
-        int firstCount = 0;
-        double lastSum = 0;
-        int lastCount = 0;
         // One pass; the last reading belongs to the last bucket, not past it
         for (DataPoint dp : data) {
             int bucket = Math.min(buckets - 1, (int) ((dp.x() - minX) / width));
             sums[bucket] += dp.y();
             counts[bucket]++;
-            if (dp.x() <= minX + width / 2) {
-                firstSum += dp.y();
-                firstCount++;
-            }
-            if (dp.x() >= maxX - width / 2) {
-                lastSum += dp.y();
-                lastCount++;
-            }
         }
         List<DataPoint> result = new ArrayList<>(buckets + 2);
-        result.add(new DataPoint(minX, firstSum / firstCount));
+        result.add(data.getFirst());
         for (int i = 0; i < buckets; i++) {
             if (counts[i] > 0) {
                 result.add(new DataPoint(minX + (i + 0.5) * width, sums[i] / counts[i]));
             }
         }
-        result.add(new DataPoint(maxX, lastSum / lastCount));
+        result.add(data.getLast());
         // Very sparse data leaves too few buckets filled to draw anything better
         return result.size() < 5 ? data : result;
     }

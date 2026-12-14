@@ -91,8 +91,7 @@ public class SvgSparkLine extends VSvg {
         RDP,
         /**
          * The default: averages of about 50 buckets, which smooths sensor noise
-         * into a calm curve. The curve still reaches the latest reading: its end
-         * is the average of the readings within half a bucket of it.
+         * into a calm curve while keeping the first and last readings as they are.
          */
         MOVING_AVERAGE,
         /**
@@ -493,7 +492,8 @@ public class SvgSparkLine extends VSvg {
     /**
      * Sets a fixed x-axis range. Data points outside this range will still be rendered
      * but may appear beyond the graph boundaries.
-     * When set, data points are positioned relative to this range instead of auto-fitting.
+     * Set the range before supplying data. With a fixed range, successive series
+     * that share an x coordinate align on the same axis.
      * @param min minimum x value (left edge of graph)
      * @param max maximum x value (right edge of graph)
      */
@@ -503,7 +503,8 @@ public class SvgSparkLine extends VSvg {
     }
 
     /**
-     * Sets a fixed x-axis range using timestamps.
+     * Sets a fixed x-axis range using timestamps. Call this before supplying data
+     * to align all series on the same time axis.
      * @param start start time (left edge of graph)
      * @param end end time (right edge of graph)
      */
@@ -715,37 +716,21 @@ public class SvgSparkLine extends VSvg {
             seriesGaps.add(showGaps ? gapsIn(series.data()) : List.of());
         }
 
-        // Apply smoothing to primary data BEFORE computing min/max
-        // This reduces memory footprint and ensures crosshair uses displayed values
-        if (smoothing == Smoothing.MOVING_AVERAGE) {
-            dataPoints = applyMovingAverage(dataPoints);
-        } else if (smoothing == Smoothing.RDP) {
-            dataPoints = applyRdpToDataPoints(dataPoints);
-        } else if (smoothing == Smoothing.LTTB) {
-            dataPoints = SparkLineGeometry.lttb(dataPoints, LTTB_POINTS);
-        }
-
-        // Apply smoothing to additional series
+        List<DataPoint> smoothedPrimary = smooth(dataPoints);
         List<DataSeries> smoothedSeries = new ArrayList<>();
         for (DataSeries series : additionalSeries) {
-            List<DataPoint> smoothedData = switch (smoothing) {
-                case MOVING_AVERAGE -> applyMovingAverage(series.data());
-                case RDP -> applyRdpToDataPoints(series.data());
-                case LTTB -> SparkLineGeometry.lttb(series.data(), LTTB_POINTS);
-                default -> series.data();
-            };
-            smoothedSeries.add(new DataSeries(smoothedData, series.color(), series.ownScale(), series.unit(), series.lineStyle()));
+            smoothedSeries.add(new DataSeries(smooth(series.data()), series.color(), series.ownScale(),
+                    series.unit(), series.lineStyle()));
         }
-        additionalSeries = smoothedSeries;
 
         // Compute global min/max across primary and all additional series
         double min = Double.POSITIVE_INFINITY;
         double max = Double.NEGATIVE_INFINITY;
-        for (DataPoint dp : dataPoints) {
+        for (DataPoint dp : smoothedPrimary) {
             if (dp.y() < min) min = dp.y();
             if (dp.y() > max) max = dp.y();
         }
-        for (DataSeries series : additionalSeries) {
+        for (DataSeries series : smoothedSeries) {
             if (series.ownScale()) {
                 continue;
             }
@@ -798,8 +783,8 @@ public class SvgSparkLine extends VSvg {
         final double finalMin = min;
         final double finalMax = max;
         List<OwnScale> ownScales = new ArrayList<>();
-        for (int i = 0; i < additionalSeries.size(); i++) {
-            DataSeries series = additionalSeries.get(i);
+        for (int i = 0; i < smoothedSeries.size(); i++) {
+            DataSeries series = smoothedSeries.get(i);
             if (series.data().isEmpty()) {
                 continue;
             }
@@ -817,7 +802,7 @@ public class SvgSparkLine extends VSvg {
         }
 
         // Draw primary series
-        appendLine(dataPoints, primaryGaps, lineColor, lineStyle, min, max, "sparkline-line");
+        appendLine(smoothedPrimary, primaryGaps, lineColor, lineStyle, min, max, "sparkline-line");
 
         // Draw reference lines on top of the data, with a faint default color
         for (ReferenceLine ref : referenceLines) {
@@ -1095,8 +1080,13 @@ public class SvgSparkLine extends VSvg {
     }
 
 
-    private List<DataPoint> applyMovingAverage(List<DataPoint> data) {
-        return SparkLineGeometry.movingAverage(data, TARGET_POINTS);
+    private List<DataPoint> smooth(List<DataPoint> data) {
+        return switch (smoothing) {
+            case MOVING_AVERAGE -> SparkLineGeometry.movingAverage(data, TARGET_POINTS);
+            case RDP -> applyRdpToDataPoints(data);
+            case LTTB -> SparkLineGeometry.lttb(data, LTTB_POINTS);
+            case NONE -> data;
+        };
     }
 
     /**
