@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -47,6 +48,25 @@ public class SvgSparkLineDrawingTest extends BrowserlessTest {
         assertEquals("0.25", part(chart, "sparkline-grid").orElseThrow().getAttribute("stroke-opacity"));
         assertEquals("0.7", part(chart, "sparkline-label").orElseThrow().getAttribute("fill-opacity"));
         assertTrue(part(chart, "sparkline-title").isPresent());
+    }
+
+    @Test
+    public void lineStylesAreSetPerSeries() {
+        SvgSparkLine chart = new SvgSparkLine(350, 140);
+        chart.setLineStyle(SvgSparkLine.LineStyle.DOTTED);
+        chart.setData(1, 3, 5);
+        var points = List.of(SvgSparkLine.DataPoint.of(0, 2), SvgSparkLine.DataPoint.of(1, 4));
+        chart.addSeries(points, null, SvgSparkLine.LineStyle.DASHED);
+        chart.addSeries(points, null);
+        chart.draw();
+
+        Element primary = part(chart, "sparkline-line").orElseThrow();
+        Element dashed = part(chart, "sparkline-series-2").orElseThrow();
+        assertEquals("1 4", primary.getAttribute("stroke-dasharray"));
+        assertTrue(primary.getClassList().contains("sparkline-dotted"));
+        assertEquals("5 4", dashed.getAttribute("stroke-dasharray"));
+        assertTrue(dashed.getClassList().contains("sparkline-dashed"));
+        assertFalse(part(chart, "sparkline-series-3").orElseThrow().hasAttribute("stroke-dasharray"));
     }
 
     @Test

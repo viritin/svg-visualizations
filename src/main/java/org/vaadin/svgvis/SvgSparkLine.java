@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -49,6 +50,7 @@ public class SvgSparkLine extends VSvg {
     private Double fixedXMax = null;
     /** Null draws in currentColor, i.e. whatever colour the page gives the text around it. */
     private Color lineColor;
+    private LineStyle lineStyle = LineStyle.SOLID;
     private List<DataSeries> additionalSeries = new ArrayList<>();
     private final List<ReferenceLine> referenceLines = new ArrayList<>();
 
@@ -108,11 +110,25 @@ public class SvgSparkLine extends VSvg {
     private static final double GAP_OPACITY = 0.4;
     private boolean useBezierCurve = true;
 
-    /**
-     * Represents an additional data series with its own color.
-     */
-    public record DataSeries(List<DataPoint> data, Color color, boolean ownScale, String unit)
-            implements java.io.Serializable {
+    /** Stroke pattern for a data series. */
+    public enum LineStyle {
+        SOLID, DASHED, DOTTED
+    }
+
+    /** Represents an additional data series. */
+    public record DataSeries(List<DataPoint> data, Color color, boolean ownScale, String unit,
+                             LineStyle lineStyle) implements java.io.Serializable {
+        public DataSeries {
+            // Records serialized before line styles were added have no style.
+            if (lineStyle == null) {
+                lineStyle = LineStyle.SOLID;
+            }
+        }
+
+        public DataSeries(List<DataPoint> data, Color color, boolean ownScale, String unit) {
+            this(data, color, ownScale, unit, LineStyle.SOLID);
+        }
+
         /** A series drawn against the primary series' scale. */
         public DataSeries(List<DataPoint> data, Color color) {
             this(data, color, false, null);
@@ -268,7 +284,12 @@ public class SvgSparkLine extends VSvg {
      * Adds an additional data series to be drawn with a different color.
      */
     public void addSeries(List<DataPoint> data, Color color) {
-        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color));
+        addSeries(data, color, LineStyle.SOLID);
+    }
+
+    /** Adds a series sharing the primary scale, with the given stroke pattern. */
+    public void addSeries(List<DataPoint> data, Color color, LineStyle lineStyle) {
+        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, false, null, lineStyle));
         changed();
     }
 
@@ -287,7 +308,12 @@ public class SvgSparkLine extends VSvg {
      *              want one), or null for none
      */
     public void addSeriesWithOwnScale(List<DataPoint> data, Color color, String unit) {
-        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, true, unit));
+        addSeriesWithOwnScale(data, color, unit, LineStyle.SOLID);
+    }
+
+    /** Adds a series with its own scale and the given stroke pattern. */
+    public void addSeriesWithOwnScale(List<DataPoint> data, Color color, String unit, LineStyle lineStyle) {
+        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, true, unit, lineStyle));
         changed();
     }
 
@@ -299,8 +325,7 @@ public class SvgSparkLine extends VSvg {
         for (int i = 0; i < values.length; i++) {
             points.add(new DataPoint(i, values[i]));
         }
-        additionalSeries.add(new DataSeries(normalizeDataPoints(points), color));
-        changed();
+        addSeries(points, color);
     }
 
     /**
@@ -375,6 +400,15 @@ public class SvgSparkLine extends VSvg {
 
     public Color getLineColor() {
         return lineColor;
+    }
+
+    /**
+     * Sets the primary series' stroke pattern. Dashed and dotted paths carry
+     * the classes {@code sparkline-dashed} and {@code sparkline-dotted}.
+     */
+    public void setLineStyle(LineStyle lineStyle) {
+        this.lineStyle = Objects.requireNonNull(lineStyle);
+        changed();
     }
 
     /**
@@ -679,7 +713,7 @@ public class SvgSparkLine extends VSvg {
                 case LTTB -> SparkLineGeometry.lttb(series.data(), LTTB_POINTS);
                 default -> series.data();
             };
-            smoothedSeries.add(new DataSeries(smoothedData, series.color(), series.ownScale(), series.unit()));
+            smoothedSeries.add(new DataSeries(smoothedData, series.color(), series.ownScale(), series.unit(), series.lineStyle()));
         }
         additionalSeries = smoothedSeries;
 
@@ -743,17 +777,17 @@ public class SvgSparkLine extends VSvg {
             String numbered = "sparkline-series-" + (i + 2);
             if (series.ownScale()) {
                 double[] range = range(series.data());
-                appendLine(series.data(), seriesGaps.get(i), series.color(), range[0], range[1],
+                appendLine(series.data(), seriesGaps.get(i), series.color(), series.lineStyle(), range[0], range[1],
                         "sparkline-series", numbered);
                 ownScales.add(new OwnScale(series, range, i + 2));
             } else {
-                appendLine(series.data(), seriesGaps.get(i), series.color(), finalMin, finalMax,
+                appendLine(series.data(), seriesGaps.get(i), series.color(), series.lineStyle(), finalMin, finalMax,
                         "sparkline-series", numbered);
             }
         }
 
         // Draw primary series
-        appendLine(dataPoints, primaryGaps, lineColor, min, max, "sparkline-line");
+        appendLine(dataPoints, primaryGaps, lineColor, lineStyle, min, max, "sparkline-line");
 
         // Draw reference lines on top of the data, with a faint default color
         for (ReferenceLine ref : referenceLines) {
@@ -921,8 +955,8 @@ public class SvgSparkLine extends VSvg {
      * faint dashed line: the curve does not pretend to know what happened there,
      * but the eye can still follow the series.
      */
-    private void appendLine(List<DataPoint> seriesData, List<double[]> gaps, Color color, double min, double max,
-                            String... classNames) {
+    private void appendLine(List<DataPoint> seriesData, List<double[]> gaps, Color color, LineStyle lineStyle,
+                            double min, double max, String... classNames) {
         List<double[]> points = new ArrayList<>(seriesData.size());
         for (DataPoint dp : seriesData) {
             double x = dp.x() * viewBoxWidth;
@@ -953,6 +987,14 @@ public class SvgSparkLine extends VSvg {
                     line.lineTo(round(run.get(i)[0]), round(run.get(i)[1]));
                 }
             }
+        }
+        if (lineStyle == LineStyle.DASHED) {
+            line.setAttribute("stroke-dasharray", "5 4");
+            line.getClassList().add("sparkline-dashed");
+        } else if (lineStyle == LineStyle.DOTTED) {
+            line.setAttribute("stroke-dasharray", "1 4");
+            line.setAttribute("stroke-linecap", "round");
+            line.getClassList().add("sparkline-dotted");
         }
         for (String className : classNames) {
             line.getClassList().add(className);
