@@ -50,6 +50,7 @@ public class SvgSparkLine extends VSvg {
     private Double fixedXMax = null;
     /** Null draws in currentColor, i.e. whatever colour the page gives the text around it. */
     private Color lineColor;
+    private Color labelColor;
     private LineStyle lineStyle = LineStyle.SOLID;
     private List<DataSeries> additionalSeries = new ArrayList<>();
     private final List<ReferenceLine> referenceLines = new ArrayList<>();
@@ -289,8 +290,7 @@ public class SvgSparkLine extends VSvg {
 
     /** Adds a series sharing the primary scale, with the given stroke pattern. */
     public void addSeries(List<DataPoint> data, Color color, LineStyle lineStyle) {
-        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, false, null, lineStyle));
-        changed();
+        addSeries(data, color, false, null, lineStyle);
     }
 
     /**
@@ -313,7 +313,14 @@ public class SvgSparkLine extends VSvg {
 
     /** Adds a series with its own scale and the given stroke pattern. */
     public void addSeriesWithOwnScale(List<DataPoint> data, Color color, String unit, LineStyle lineStyle) {
-        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, true, unit, lineStyle));
+        addSeries(data, color, true, unit, lineStyle);
+    }
+
+    private void addSeries(List<DataPoint> data, Color color, boolean ownScale, String unit, LineStyle lineStyle) {
+        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, ownScale, unit, lineStyle));
+        if (!data.isEmpty()) {
+            dataDropped = false;
+        }
         changed();
     }
 
@@ -400,6 +407,16 @@ public class SvgSparkLine extends VSvg {
 
     public Color getLineColor() {
         return lineColor;
+    }
+
+    /**
+     * Sets the colour of the title, shared scale, time labels and grid.
+     * With {@code null} (the default) they follow the primary line colour,
+     * or {@code currentColor} if that is also unset.
+     */
+    public void setLabelColor(Color labelColor) {
+        this.labelColor = labelColor;
+        changed();
     }
 
     /**
@@ -685,7 +702,11 @@ public class SvgSparkLine extends VSvg {
         dirty = false;
         getElement().removeAllChildren();
 
-        if (dataPoints.isEmpty()) return;
+        if (dataPoints.isEmpty() && additionalSeries.stream().allMatch(series -> series.data().isEmpty())) {
+            return;
+        }
+
+        Color axesColor = labelColor != null ? labelColor : lineColor;
 
         // Gaps come from the data as it is: a downsampler's points are unevenly spaced
         List<double[]> primaryGaps = showGaps ? gapsIn(dataPoints) : List.of();
@@ -718,8 +739,8 @@ public class SvgSparkLine extends VSvg {
         additionalSeries = smoothedSeries;
 
         // Compute global min/max across primary and all additional series
-        double min = dataPoints.getFirst().y();
-        double max = dataPoints.getFirst().y();
+        double min = Double.POSITIVE_INFINITY;
+        double max = Double.NEGATIVE_INFINITY;
         for (DataPoint dp : dataPoints) {
             if (dp.y() < min) min = dp.y();
             if (dp.y() > max) max = dp.y();
@@ -740,6 +761,12 @@ public class SvgSparkLine extends VSvg {
             if (ref.value() > max) max = ref.value();
         }
 
+        boolean hasSharedScale = min <= max;
+        if (!hasSharedScale) {
+            min = 0;
+            max = 1;
+        }
+
         // Add a small padding when everything coincides on a single y value
         // (e.g. perfectly flat data and a reference line at the same value),
         // avoiding a division by zero below and centering the flat line.
@@ -754,13 +781,13 @@ public class SvgSparkLine extends VSvg {
 
         LineElement minLine = faint(stroked(new LineElement()
                 .from(0, minY)
-                .to(viewBoxWidth, minY), lineColor)
+                .to(viewBoxWidth, minY), axesColor)
                 .strokeWidth(1)
                 .strokeDasharray(2, 2), GRID_OPACITY, "sparkline-grid");
 
         LineElement maxLine = faint(stroked(new LineElement()
                 .from(0, maxY)
-                .to(viewBoxWidth, maxY), lineColor)
+                .to(viewBoxWidth, maxY), axesColor)
                 .strokeWidth(1)
                 .strokeDasharray(2, 2), GRID_OPACITY, "sparkline-grid");
 
@@ -773,6 +800,9 @@ public class SvgSparkLine extends VSvg {
         List<OwnScale> ownScales = new ArrayList<>();
         for (int i = 0; i < additionalSeries.size(); i++) {
             DataSeries series = additionalSeries.get(i);
+            if (series.data().isEmpty()) {
+                continue;
+            }
             // Numbered from 2, the primary series being the first, for page CSS to tell them apart
             String numbered = "sparkline-series-" + (i + 2);
             if (series.ownScale()) {
@@ -817,7 +847,9 @@ public class SvgSparkLine extends VSvg {
 
         // Labels
         // Locale.ROOT: the JVM's default locale is the server's, not the viewer's
-        appendScaleLabels(0, TextElement.TextAnchor.START, min, max, unit, lineColor, "sparkline-line-label");
+        if (hasSharedScale) {
+            appendScaleLabels(0, TextElement.TextAnchor.START, min, max, unit, axesColor, "sparkline-line-label");
+        }
         appendOwnScaleLabels(ownScales);
 
         if (title != null) {
@@ -826,7 +858,7 @@ public class SvgSparkLine extends VSvg {
             TextElement titleLabel = filled(new TextElement(centred ? viewBoxWidth / 2.0 : viewBoxWidth, fontSize - 2.5, title)
                     .fontSize(fontSize)
                     .fontWeight(TextElement.FontWeight.BOLD)
-                    .textAnchor(centred ? TextElement.TextAnchor.MIDDLE : TextElement.TextAnchor.END), lineColor);
+                    .textAnchor(centred ? TextElement.TextAnchor.MIDDLE : TextElement.TextAnchor.END), axesColor);
             titleLabel.getClassList().add("sparkline-title");
             getElement().appendChild(titleLabel);
         }
@@ -834,13 +866,13 @@ public class SvgSparkLine extends VSvg {
         if (timeScaleStart != null) {
             TextElement startLabel = axisLabel(filled(new TextElement(0, height + 3 * fontSize, timeScaleStart)
                     .fontSize(fontSize)
-                    .textAnchor(TextElement.TextAnchor.START), lineColor));
+                    .textAnchor(TextElement.TextAnchor.START), axesColor));
             getElement().appendChild(startLabel);
         }
         if (timeScaleEnd != null) {
             TextElement endLabel = axisLabel(filled(new TextElement(viewBoxWidth, height + 3 * fontSize, timeScaleEnd)
                     .fontSize(fontSize)
-                    .textAnchor(TextElement.TextAnchor.END), lineColor));
+                    .textAnchor(TextElement.TextAnchor.END), axesColor));
             getElement().appendChild(endLabel);
         }
 

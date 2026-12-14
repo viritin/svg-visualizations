@@ -70,6 +70,32 @@ public class SvgSparkLineDrawingTest extends BrowserlessTest {
     }
 
     @Test
+    public void additionalSeriesDrawWithoutPrimaryData() {
+        SvgSparkLine chart = new SvgSparkLine(100);
+        ui().add(chart);
+        chart.setData(List.of());
+        chart.setTimeScale("Mon", "Sun");
+        chart.addSeries(List.of(), null);
+        chart.addSeries(List.of(SvgSparkLine.DataPoint.of(0, 10), SvgSparkLine.DataPoint.of(1, 15)), null);
+        chart.addSeries(List.of(SvgSparkLine.DataPoint.of(0, 12), SvgSparkLine.DataPoint.of(1, 20)), null);
+        respond();
+
+        assertTrue(part(chart, "sparkline-line").isEmpty());
+        assertTrue(part(chart, "sparkline-series-2").isEmpty());
+        assertTrue(part(chart, "sparkline-series-3").isPresent());
+        assertEquals(List.of("10.0", "20.0"), labels(chart, "sparkline-line-label"));
+        assertTrue(labels(chart, "sparkline-label").containsAll(List.of("Mon", "Sun")));
+
+        chart.addSeriesWithOwnScale(
+                List.of(SvgSparkLine.DataPoint.of(0, 1000), SvgSparkLine.DataPoint.of(1, 1010)), null, " hPa");
+        respond();
+
+        assertTrue(part(chart, "sparkline-series-2").isPresent());
+        assertTrue(labels(chart, "sparkline-line-label").isEmpty());
+        assertEquals(List.of("1000.0 hPa", "1010.0 hPa"), spans(chart, "sparkline-series-label"));
+    }
+
+    @Test
     public void theScaleIsTheSameInEveryLocale() {
         Locale original = Locale.getDefault();
         try {
