@@ -7,6 +7,7 @@ import com.vaadin.flow.dom.Element;
 import org.junit.jupiter.api.Test;
 import org.vaadin.svgvis.SvgSparkLine;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -242,6 +243,82 @@ public class SvgSparkLineDrawingTest extends BrowserlessTest {
         chart.draw();
         assertTrue(part(chart, "sparkline-day").isEmpty());
         assertTrue(part(chart, "sparkline-marker").isEmpty());
+    }
+
+    @Test
+    public void barsUseAZeroBasedScaleAndOmitDryAndMissingBuckets() {
+        Instant start = Instant.parse("2026-03-23T00:00:00Z");
+        Duration hour = Duration.ofHours(1);
+        SvgSparkLine chart = new SvgSparkLine(350, 140);
+        chart.setXRange(start, start.plus(Duration.ofDays(1)));
+        chart.setMinScaleMax(1);
+        chart.setUnit(" mm");
+        ui().add(chart);
+        chart.addBarSeries(List.of(
+                SvgSparkLine.DataPoint.of(start, 0.15),
+                SvgSparkLine.DataPoint.of(start.plus(hour), 0),
+                SvgSparkLine.DataPoint.of(start.plus(hour.multipliedBy(2)), Double.NaN),
+                SvgSparkLine.DataPoint.of(start.minus(hour), 30)), null, SvgSparkLine.BarStyle.FILLED, hour);
+        respond();
+
+        assertEquals(List.of("0.0 mm", "1.0 mm"), labels(chart, "sparkline-line-label"));
+        assertTrue(part(chart, "sparkline-line").isEmpty());
+        assertEquals(1, part(chart, "sparkline-bars-2").orElseThrow().getChildCount());
+
+        chart.addBarSeries(List.of(SvgSparkLine.DataPoint.of(start, 0)), null, SvgSparkLine.BarStyle.FILLED, hour);
+        respond();
+
+        assertTrue(part(chart, "sparkline-bars").isEmpty());
+        assertEquals(List.of("0.0 mm", "1.0 mm"), labels(chart, "sparkline-line-label"));
+    }
+
+    @Test
+    public void outlinedBarsUseAnIndependentScaleBehindTheLines() {
+        Instant start = Instant.parse("2026-03-23T00:00:00Z");
+        Duration hour = Duration.ofHours(1);
+        SvgSparkLine chart = new SvgSparkLine(350, 140);
+        chart.setXRange(start, start.plus(hour.multipliedBy(3)));
+        chart.setMinScaleMax(1);
+        chart.setData(new Instant[]{start, start.plus(hour)}, new double[]{-5, 5});
+        chart.addSeries(List.of(SvgSparkLine.DataPoint.of(start, 2)), null);
+        chart.addBarSeriesWithOwnScale(List.of(
+                SvgSparkLine.DataPoint.of(start, 0.1),
+                SvgSparkLine.DataPoint.of(start.plus(hour), 0.15),
+                SvgSparkLine.DataPoint.of(start.plus(hour.multipliedBy(2)), 0.12)),
+                null, SvgSparkLine.BarStyle.OUTLINED, hour, " mm", List.of(0.2, 1.0, 0.2));
+        chart.draw();
+
+        assertEquals(List.of("-5.0", "5.0"), labels(chart, "sparkline-line-label"));
+        assertEquals(List.of("0.0 mm", "1.0 mm"), spans(chart, "sparkline-series-label-3"));
+        Element bars = part(chart, "sparkline-bars-3").orElseThrow();
+        assertEquals("0.2", bars.getAttribute("fill-opacity"));
+        assertEquals(2, bars.getChildCount());
+        assertEquals("0.2", bars.getChild(0).getAttribute("opacity"));
+        List<Element> children = chart.getElement().getChildren().toList();
+        assertTrue(children.indexOf(bars) < children.indexOf(part(chart, "sparkline-series-2").orElseThrow()));
+        assertTrue(children.indexOf(bars) < children.indexOf(part(chart, "sparkline-line").orElseThrow()));
+    }
+
+    @Test
+    public void edgeBucketsExtendTheDrawnAxisWithoutIncludingOutsideBuckets() {
+        Instant start = Instant.parse("2026-03-23T00:00:00Z");
+        Duration hour = Duration.ofHours(1);
+        SvgSparkLine chart = new SvgSparkLine(300, 140);
+        chart.setXRange(start.plusSeconds(1800), start.plusSeconds(5400));
+        chart.addBarSeries(List.of(
+                SvgSparkLine.DataPoint.of(start.minus(hour), 10),
+                SvgSparkLine.DataPoint.of(start, 0),
+                SvgSparkLine.DataPoint.of(start.plus(hour), 1.2),
+                SvgSparkLine.DataPoint.of(start.plus(hour.multipliedBy(2)), 20)),
+                null, SvgSparkLine.BarStyle.OUTLINED, hour);
+
+        assertTrue(chart.getTimeAt(0.5).isEmpty());
+        ui().add(chart);
+        respond();
+        assertEquals(start, chart.getTimeAt(0).orElseThrow(), "the dry edge bucket still defines the axis");
+        assertEquals(start.plus(hour), chart.getTimeAt(0.5).orElseThrow());
+        assertEquals(start.plus(hour.multipliedBy(2)), chart.getTimeAt(1).orElseThrow());
+        assertEquals(List.of("0.0", "1.2"), labels(chart, "sparkline-line-label"));
     }
 
     /** The texts of the spans with the class, row by row. */

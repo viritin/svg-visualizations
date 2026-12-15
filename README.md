@@ -125,6 +125,16 @@ Add to your `pom.xml`:
 
 Run the `TestServer` class from your IDE to start the development server.
 
+The following command starts the demo on the Mac that runs the iOS Simulator.
+
+```bash
+mvn org.springframework.boot:spring-boot-maven-plugin:4.1.1:test-run \
+  -Dspring-boot.run.main-class=org.vaadin.svgvis.TestServer \
+  "-Dspring-boot.run.arguments=--server.port=9999 --server.address=127.0.0.1"
+```
+
+Open [localhost:9999/range-selection](http://localhost:9999/range-selection). Drag horizontally over either chart to select a time range. Rain selections snap to whole buckets. Tap a chart to clear its selection. Swipe vertically over a chart to scroll the page.
+
 Run performance tests:
 
 ```bash

@@ -65,4 +65,35 @@ public class SvgSparkLineCrosshairTest extends BrowserlessTest {
 
         assertEquals(List.of(0.5), reported);
     }
+
+    @Test
+    public void selectionCanBeEnabledAfterDrawingAndReportsOnlyValidIntervals() {
+        SvgSparkLine chart = new SvgSparkLine(100);
+        chart.setData(1, 3, 2);
+        UI.getCurrent().add(chart);
+        List<SvgSparkLine.RangeSelection> selections = new ArrayList<>();
+        chart.setRangeSelectionListener(selections::add);
+        assertEquals("pan-y", chart.getElement().getStyle().get("touch-action"));
+
+        select(chart, 0.2, 0.7);
+        select(chart, 0.7, 0.2);
+        select(chart, 0.5, 0.5);
+        select(chart, -0.1, 0.5);
+        UI.getCurrent().remove(chart);
+        UI.getCurrent().add(chart);
+        select(chart, 0, 1);
+        chart.setRangeSelectionListener(null);
+        select(chart, 0.4, 0.5);
+
+        assertEquals(List.of(new SvgSparkLine.RangeSelection(0.2, 0.7),
+                new SvgSparkLine.RangeSelection(0, 1)), selections);
+    }
+
+    private static void select(SvgSparkLine chart, double start, double end) {
+        var data = JacksonUtils.createObjectNode();
+        data.put("event.detail.startX", start);
+        data.put("event.detail.endX", end);
+        chart.getElement().getNode().getFeature(ElementListenerMap.class)
+                .fireEvent(new DomEvent(chart.getElement(), "svgvis-range-select", data));
+    }
 }

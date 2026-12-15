@@ -7,10 +7,12 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.internal.StateTree;
 import com.vaadin.flow.internal.StateTree.BeforeClientResponseEntry;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.router.RouterLink;
 import in.virit.color.NamedColor;
 import in.virit.color.RgbColor;
 import org.vaadin.firitin.components.button.VButton;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
@@ -25,6 +27,9 @@ public class SvgSparkLineTestUI extends VerticalLayout {
     public SvgSparkLineTestUI() {
         setWidthFull();
         add(new H3("SvgSparkLine Component Test"));
+        add(new RouterLink("Turun sade-ennuste", PrecipitationTestUI.class));
+        add(new RouterLink("Kaavion aluevalinta", RangeSelectionTestUI.class));
+        add(new RouterLink("Kapean kaavion sadepylväät", CompactBarsTestUI.class));
 
         add(createBasicSparkLine());
         add(createColoredSparkLine());
@@ -34,6 +39,7 @@ public class SvgSparkLineTestUI extends VerticalLayout {
         add(createReferenceLineSparkLine());
         add(createFluidWidthSparkLine());
         add(createForecastSparkLine());
+        add(createRainSparkLine());
 
         add(crosshairInfo);
         crosshairInfo.setId("crosshair-info");
@@ -58,6 +64,34 @@ public class SvgSparkLineTestUI extends VerticalLayout {
         }
         chart.setData(readings);
         chart.addSeries(forecast, null, SvgSparkLine.LineStyle.DASHED);
+        return chart;
+    }
+
+    private SvgSparkLine createRainSparkLine() {
+        SvgSparkLine chart = new SvgSparkLine(140);
+        chart.setWidth("350px");
+        chart.setId("rain-sparkline");
+        Instant start = Instant.parse("2026-03-23T00:00:00Z");
+        Duration bucket = Duration.ofHours(1);
+        chart.setXRange(start, start.plus(7, ChronoUnit.DAYS));
+        chart.setDayGrid(ZoneOffset.UTC, Locale.ENGLISH);
+        chart.addVerticalMarker(start.plus(1, ChronoUnit.DAYS), null, "now");
+        chart.setMinScaleMax(1);
+        chart.setUnit(" mm");
+        chart.setTitle("Precipitation");
+
+        var readings = new ArrayList<SvgSparkLine.DataPoint>();
+        var forecast = new ArrayList<SvgSparkLine.DataPoint>();
+        var probabilities = new ArrayList<Double>();
+        for (int hour = 0; hour < 24; hour++) {
+            readings.add(SvgSparkLine.DataPoint.of(start.plus(hour, ChronoUnit.HOURS), 0.18));
+        }
+        for (int hour = 24; hour < 168; hour++) {
+            forecast.add(SvgSparkLine.DataPoint.of(start.plus(hour, ChronoUnit.HOURS), 0.15));
+            probabilities.add(hour % 2 == 0 ? 0.2 : 1.0);
+        }
+        chart.addBarSeries(readings, NamedColor.BLUE, SvgSparkLine.BarStyle.FILLED, bucket);
+        chart.addBarSeries(forecast, NamedColor.BLUE, SvgSparkLine.BarStyle.OUTLINED, bucket, probabilities);
         return chart;
     }
 

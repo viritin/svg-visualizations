@@ -11,15 +11,21 @@ import org.vaadin.firitin.element.svg.SvgGraphicsElement;
 import org.vaadin.firitin.element.svg.TSpanElement;
 import org.vaadin.firitin.element.svg.TextElement;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.StringJoiner;
 import java.util.function.Consumer;
+import java.util.function.DoubleUnaryOperator;
 
 /**
  * A lightweight SVG-based sparkline/line chart component.
@@ -39,7 +45,10 @@ import java.util.function.Consumer;
  * labels), {@code sparkline-title} and {@code sparkline-crosshair}. Additional
  * series and their scale labels are also numbered in the order they were added,
  * from 2 as the primary series is the first ({@code sparkline-series-2},
- * {@code sparkline-series-label-2}, ...), so page CSS can colour each.
+ * {@code sparkline-series-label-2}, ...), so page CSS can colour each. Bar series
+ * use {@code sparkline-bars} and the same numbering ({@code sparkline-bars-2}, ...).
+ * In compact charts, neighbouring filled bars share a one-pixel divider when there is room.
+ * Set {@code --sparkline-bar-separator-color} to customise its colour.
  */
 public class SvgSparkLine extends VSvg {
     private final int height;
@@ -52,6 +61,7 @@ public class SvgSparkLine extends VSvg {
     private Double fixedXMin = null;
     private Double fixedXMax = null;
     private boolean timeRange;
+    private TimeAxis drawnTimeAxis;
     private ZoneId dayGridZone;
     private Locale dayGridLocale;
     private final List<VerticalMarker> verticalMarkers = new ArrayList<>();
@@ -59,7 +69,8 @@ public class SvgSparkLine extends VSvg {
     private Color lineColor;
     private Color labelColor;
     private LineStyle lineStyle = LineStyle.SOLID;
-    private List<DataSeries> additionalSeries = new ArrayList<>();
+    private double minScaleMax;
+    private List<Series> additionalSeries = new ArrayList<>();
     private final List<ReferenceLine> referenceLines = new ArrayList<>();
 
     /**
@@ -122,9 +133,25 @@ public class SvgSparkLine extends VSvg {
         SOLID, DASHED, DOTTED
     }
 
-    /** Represents an additional data series. */
+    /** Appearance of a column. */
+    public enum BarStyle {
+        FILLED, OUTLINED
+    }
+
+    private interface Series extends java.io.Serializable {
+        List<DataPoint> data();
+        Color color();
+        boolean ownScale();
+        String unit();
+    }
+
+    private record BarSeries(List<DataPoint> data, Color color, boolean ownScale, String unit,
+                             BarStyle style, double bucketMillis, List<Double> opacities) implements Series {
+    }
+
+    /** Represents an additional line series. */
     public record DataSeries(List<DataPoint> data, Color color, boolean ownScale, String unit,
-                             LineStyle lineStyle) implements java.io.Serializable {
+                             LineStyle lineStyle) implements Series {
         public DataSeries {
             // Records serialized before line styles were added have no style.
             if (lineStyle == null) {
@@ -150,6 +177,20 @@ public class SvgSparkLine extends VSvg {
      */
     public record ReferenceLine(double value, Color color, String label) implements java.io.Serializable {}
 
+    private record TimeAxis(double start, double end) implements java.io.Serializable {
+        double span() {
+            return end - start;
+        }
+
+        double fraction(double millis) {
+            return (millis - start) / span();
+        }
+
+        boolean overlaps(double bucketStart, double bucketWidth) {
+            return Double.isFinite(bucketStart) && bucketStart < end && bucketStart - start > -bucketWidth;
+        }
+    }
+
     private record VerticalMarker(long epochMillis, Color color, String label) implements java.io.Serializable {}
 
     private String title;
@@ -161,7 +202,18 @@ public class SvgSparkLine extends VSvg {
     private LineElement crosshairLine;
     private boolean crosshairEnabled = false;
     /** The server side crosshair listeners are registered once, however often this is attached. */
-    private boolean crosshairEventsRegistered;
+    private boolean pointerEventsRegistered;
+    private Consumer<RangeSelection> rangeSelectionListener;
+    private Runnable rangeSelectionClearListener;
+
+    /** A selected interval on the displayed x-axis, from left to right in [0, 1]. */
+    public record RangeSelection(double startX, double endX) implements java.io.Serializable {
+        public RangeSelection {
+            if (!(0 <= startX && startX < endX && endX <= 1)) {
+                throw new IllegalArgumentException("Expected 0 <= startX < endX <= 1");
+            }
+        }
+    }
 
     /**
      * Creates a sparkline with fixed pixel dimensions.
@@ -325,8 +377,12 @@ public class SvgSparkLine extends VSvg {
     }
 
     private void addSeries(List<DataPoint> data, Color color, boolean ownScale, String unit, LineStyle lineStyle) {
-        additionalSeries.add(new DataSeries(normalizeDataPoints(data), color, ownScale, unit, lineStyle));
-        if (!data.isEmpty()) {
+        addSeries(new DataSeries(normalizeDataPoints(data), color, ownScale, unit, lineStyle));
+    }
+
+    private void addSeries(Series series) {
+        additionalSeries.add(series);
+        if (!series.data().isEmpty()) {
             dataDropped = false;
         }
         changed();
@@ -341,6 +397,66 @@ public class SvgSparkLine extends VSvg {
             points.add(new DataPoint(i, values[i]));
         }
         addSeries(points, color);
+    }
+
+    /**
+     * Adds columns to the shared scale. Each point starts a bucket of the given
+     * duration. Use timestamped points and set a time range with
+     * {@link #setXRange(Instant, Instant)}. Missing (NaN) and non-positive values
+     * leave empty buckets. The shared scale starts at zero when it has columns.
+     * Use a separate scale for lines with negative values.
+     */
+    public void addBarSeries(List<DataPoint> points, Color color, BarStyle style, Duration bucket) {
+        addBarSeries(points, color, style, bucket, List.of());
+    }
+
+    /**
+     * Adds columns with one opacity in [0, 1] per point. An empty list uses
+     * full opacity for every column.
+     */
+    public void addBarSeries(List<DataPoint> points, Color color, BarStyle style, Duration bucket,
+                             List<Double> opacities) {
+        addBars(points, color, style, bucket, false, null, opacities);
+    }
+
+    /** Adds columns with a zero-based scale labelled at the right edge. */
+    public void addBarSeriesWithOwnScale(List<DataPoint> points, Color color, BarStyle style, Duration bucket,
+                                         String unit) {
+        addBarSeriesWithOwnScale(points, color, style, bucket, unit, List.of());
+    }
+
+    /** Adds columns with their own scale and optional per-point opacities in [0, 1]. */
+    public void addBarSeriesWithOwnScale(List<DataPoint> points, Color color, BarStyle style, Duration bucket,
+                                         String unit, List<Double> opacities) {
+        addBars(points, color, style, bucket, true, unit, opacities);
+    }
+
+    private void addBars(List<DataPoint> points, Color color, BarStyle style, Duration bucket,
+                         boolean ownScale, String unit, List<Double> opacities) {
+        double bucketMillis = bucket.getSeconds() * 1000.0 + bucket.getNano() / 1_000_000.0;
+        if (bucketMillis <= 0) {
+            throw new IllegalArgumentException("The bucket duration must be positive");
+        }
+        if (!opacities.isEmpty() && (opacities.size() != points.size()
+                || opacities.stream().anyMatch(opacity -> opacity == null || !Double.isFinite(opacity)
+                        || opacity < 0 || opacity > 1))) {
+            throw new IllegalArgumentException("Supply an opacity in [0, 1] for every point");
+        }
+        addSeries(new BarSeries(List.copyOf(points), color, ownScale, unit, Objects.requireNonNull(style),
+                bucketMillis, List.copyOf(opacities)));
+    }
+
+    /**
+     * Sets a floor for the upper limit of every scale containing bars.
+     * Use zero to auto-scale to the highest value. A dry scale with no
+     * floor is shown from zero to one.
+     */
+    public void setMinScaleMax(double minScaleMax) {
+        if (!Double.isFinite(minScaleMax) || minScaleMax < 0) {
+            throw new IllegalArgumentException("The minimum scale maximum must be finite and non-negative");
+        }
+        this.minScaleMax = minScaleMax;
+        changed();
     }
 
     /**
@@ -500,7 +616,7 @@ public class SvgSparkLine extends VSvg {
 
     /**
      * Adds a persistent vertical marker to the time axis. Markers are drawn
-     * only inside a range set with {@link #setXRange(Instant, Instant)}.
+     * inside the displayed time range set with {@link #setXRange(Instant, Instant)}.
      * Use {@code null} for the grid colour or to omit the label.
      */
     public void addVerticalMarker(Instant time, Color color, String label) {
@@ -540,10 +656,11 @@ public class SvgSparkLine extends VSvg {
     }
 
     /**
-     * Sets a fixed x-axis range using timestamps. Call this before supplying data
-     * to align all series on the same time axis.
-     * @param start start time (left edge of graph)
-     * @param end end time (right edge of graph)
+     * Sets the requested x-axis range using timestamps. Call this before supplying
+     * data to align all series on the same time axis. When a bar bucket overlaps
+     * an edge of the range, the displayed axis expands to include that entire bucket.
+     * @param start inclusive start of the requested range
+     * @param end exclusive end of the requested range for bar buckets
      */
     public void setXRange(Instant start, Instant end) {
         this.fixedXMin = (double) start.toEpochMilli();
@@ -563,7 +680,70 @@ public class SvgSparkLine extends VSvg {
     public void setCrosshairListener(Consumer<Double> listener) {
         this.crosshairListener = listener;
         this.crosshairEnabled = listener != null;
+        setInteractionAttribute("data-crosshair", crosshairEnabled);
         changed();
+        if (crosshairEnabled && isAttached()) {
+            setupPointerEvents();
+        }
+    }
+
+    /**
+     * Enables horizontal drag selection. The callback receives the ordered ends
+     * of the interval when the user releases the pointer. The browser displays
+     * the selection as the user drags and handles vertical touch scrolling.
+     * An end inside a bar bucket snaps outwards to its boundary, including
+     * buckets with zero values. A click or tap clears the selection.
+     * Pass null to disable selection. On a time chart, use {@link #getTimeAt(double)}
+     * to translate the positions into timestamps.
+     */
+    public void setRangeSelectionListener(Consumer<RangeSelection> listener) {
+        this.rangeSelectionListener = listener;
+        setInteractionAttribute("data-range-selection", listener != null);
+        var style = getElement().getStyle();
+        if (listener == null) {
+            style.remove("user-select");
+            style.remove("-webkit-user-select");
+        } else {
+            style.set("user-select", "none");
+            style.set("-webkit-user-select", "none");
+        }
+        if (isAttached()) {
+            if (listener == null) {
+                getElement().executeJs("this._resetRangeSelection?.()");
+            } else {
+                setupPointerEvents();
+            }
+        }
+    }
+
+    /** Sets the callback for clearing a visible selection with a click or tap. */
+    public void setRangeSelectionClearListener(Runnable listener) {
+        this.rangeSelectionClearListener = listener;
+    }
+
+    private void setInteractionAttribute(String name, boolean enabled) {
+        if (enabled) {
+            getElement().setAttribute(name, "");
+        } else {
+            getElement().removeAttribute(name);
+        }
+    }
+
+    /**
+     * Resolves a relative x position (for example from {@link #setCrosshairListener})
+     * against the last drawn time axis, including any extension for edge buckets.
+     * Returns empty when no time axis has been drawn.
+     *
+     * @param relativeX position from zero at the left edge to one at the right edge
+     */
+    public Optional<Instant> getTimeAt(double relativeX) {
+        if (!(relativeX >= 0 && relativeX <= 1)) {
+            throw new IllegalArgumentException("The relative x position must be in [0, 1]");
+        }
+        if (drawnTimeAxis == null) {
+            return Optional.empty();
+        }
+        return Optional.of(Instant.ofEpochMilli(Math.round(drawnTimeAxis.start() + relativeX * drawnTimeAxis.span())));
     }
 
     /**
@@ -600,8 +780,8 @@ public class SvgSparkLine extends VSvg {
         // The drawn elements survive a detach; the data does not (draw() drops it),
         // so drawing again on every attach wiped a chart that was moved or re-shown
         drawIfPossible();
-        if (crosshairEnabled) {
-            setupCrosshairEvents();
+        if (crosshairEnabled || rangeSelectionListener != null) {
+            setupPointerEvents();
         }
         setupTextScaling();
     }
@@ -618,6 +798,101 @@ public class SvgSparkLine extends VSvg {
             const svg = this;
             const viewBoxWidth = %d;
             const viewBoxHeight = %d;
+            svg._stopLayoutObservers?.();
+
+            function updateBars(scaleX) {
+                const groups = Array.from(svg.querySelectorAll('.sparkline-bars'), group => {
+                    const width = Number(group.getAttribute('data-bucket-width'));
+                    const baseline = Number(group.getAttribute('data-bar-baseline'));
+                    const outlined = group.getAttribute('data-bar-style') === 'OUTLINED';
+                    const bucketPixels = width * scaleX;
+                    const gapPixels = Math.max(bucketPixels * 0.1, 1);
+                    // Opposing outlines eat into the gap by one stroke width in total.
+                    const outlineWidth = outlined ? (parseFloat(getComputedStyle(group).strokeWidth) || 0) : 0;
+                    const compact = bucketPixels <= 5 || (outlined && gapPixels - outlineWidth < 1);
+                    const hasRoomForDivider = bucketPixels >= 2;
+                    const inset = compact ? 0 : gapPixels / scaleX / 2;
+                    const strokeWidth = outlined && compact && hasRoomForDivider ? 1 : outlineWidth;
+                    const edgeInset = Math.min(width, strokeWidth / scaleX) / 2;
+                    const paths = Array.from(group.querySelectorAll('path[data-bar-points]'), path => {
+                        const points = path.getAttribute('data-bar-points').split(',').map(Number);
+                        const bars = [];
+                        for (let i = 0; i < points.length; i += 2) {
+                            let left = Math.max(edgeInset, points[i] + inset);
+                            let right = Math.min(viewBoxWidth - edgeInset, points[i] + width - inset);
+                            if (compact) {
+                                // A bucket end and the following start can differ by floating-point noise.
+                                left = Math.round(left * 1e6) / 1e6;
+                                right = Math.round(right * 1e6) / 1e6;
+                            }
+                            if (left < right) bars.push({left, right, top: points[i + 1]});
+                        }
+                        return {path, bars};
+                    });
+                    return {group, baseline, outlined, compact, hasRoomForDivider, paths};
+                });
+
+                const compactEnds = new Map();
+                for (const {outlined, compact, hasRoomForDivider, paths} of groups) {
+                    if (!compact) continue;
+                    for (const {bars} of paths) {
+                        for (const bar of bars) {
+                            compactEnds.set(bar.right, {top: bar.top, outlined, hasRoomForDivider});
+                        }
+                    }
+                }
+
+                let separators = '';
+                for (const {baseline, outlined, compact, hasRoomForDivider, paths} of groups) {
+                    for (const {path, bars} of paths) {
+                        let d = '';
+                        for (const {left, right, top} of bars) {
+                            const previous = compact ? compactEnds.get(left) : undefined;
+                            const box = 'M' + left + ' ' + top + 'H' + right + 'V' + baseline + 'H' + left;
+                            if (outlined && previous?.outlined) {
+                                // Keep one shared outline. Add the exposed edge if this bar is taller.
+                                d += box;
+                                if (top < previous.top) d += 'M' + left + ' ' + top + 'V' + previous.top;
+                            } else {
+                                d += box + 'Z';
+                            }
+                            if (!outlined && hasRoomForDivider && previous?.hasRoomForDivider && !previous.outlined) {
+                                separators += 'M' + left + ' ' + Math.max(top, previous.top) + 'V' + baseline;
+                            }
+                        }
+                        path.setAttribute('d', d);
+                        if (outlined) {
+                            if (compact && hasRoomForDivider) {
+                                path.setAttribute('stroke-width', '1');
+                                path.setAttribute('shape-rendering', 'crispEdges');
+                            } else {
+                                path.removeAttribute('stroke-width');
+                                path.removeAttribute('shape-rendering');
+                            }
+                        }
+                    }
+                }
+
+                const lastGroup = groups.at(-1)?.group;
+                if (!lastGroup) return;
+                let divider = lastGroup.querySelector('.sparkline-bar-separators');
+                if (!separators) {
+                    divider?.remove();
+                    return;
+                }
+                if (!divider) {
+                    divider = document.createElementNS(svg.namespaceURI, 'path');
+                    divider.setAttribute('class', 'sparkline-bar-separators');
+                    divider.setAttribute('fill', 'none');
+                    divider.setAttribute('stroke', 'var(--sparkline-bar-separator-color, Canvas)');
+                    divider.setAttribute('stroke-width', '1');
+                    divider.setAttribute('vector-effect', 'non-scaling-stroke');
+                    divider.setAttribute('shape-rendering', 'crispEdges');
+                    divider.setAttribute('pointer-events', 'none');
+                    lastGroup.appendChild(divider);
+                }
+                divider.setAttribute('d', separators);
+            }
 
             function updateTextScale() {
                 const rect = svg.getBoundingClientRect();
@@ -632,6 +907,8 @@ public class SvgSparkLine extends VSvg {
                     text.style.transformOrigin = x + 'px center';
                     text.style.transform = 'scaleX(' + inverseScaleX + ')';
                 });
+                updateBars(scaleX);
+
                 const edgeLabels = Array.from(svg.querySelectorAll('.sparkline-time-label'),
                     label => label.getBoundingClientRect());
                 svg.querySelectorAll('.sparkline-day-label').forEach(label => {
@@ -643,96 +920,264 @@ public class SvgSparkLine extends VSvg {
                 });
             }
 
-            new ResizeObserver(updateTextScale).observe(svg);
-            svg._updateTextScale = updateTextScale;
-            requestAnimationFrame(updateTextScale);
+            let frame;
+            function scheduleLayout() {
+                if (frame !== undefined) return;
+                frame = requestAnimationFrame(() => {
+                    frame = undefined;
+                    if (svg.isConnected) updateTextScale();
+                });
+            }
+
+            const resizeObserver = new ResizeObserver(scheduleLayout);
+            const mutationObserver = new MutationObserver(records => {
+                if (!svg.isConnected) {
+                    stopObservers();
+                    return;
+                }
+                if (records.some(record => record.removedNodes.length)) observeAncestors();
+                scheduleLayout();
+            });
+            let ancestors = new Set();
+            let transitionListeners;
+
+            function observeAncestors() {
+                const current = new Set();
+                for (let node = svg; node; node = node.assignedSlot ?? node.parentNode ?? node.host) {
+                    current.add(node);
+                    if (node.assignedSlot && node.parentNode) current.add(node.parentNode);
+                }
+                if (current.size === ancestors.size && [...current].every(node => ancestors.has(node))) return;
+                ancestors = current;
+                mutationObserver.disconnect();
+                transitionListeners?.abort();
+                transitionListeners = new AbortController();
+                const options = {signal: transitionListeners.signal};
+                for (const node of ancestors) {
+                    if (node instanceof Element) {
+                        mutationObserver.observe(node, {
+                            attributes: true, attributeFilter: ['class', 'style', 'transform'], childList: node !== svg
+                        });
+                        node.addEventListener('transitionend', scheduleLayout, options);
+                        node.addEventListener('transitioncancel', scheduleLayout, options);
+                        node.addEventListener('animationend', scheduleLayout, options);
+                    } else {
+                        mutationObserver.observe(node, {childList: true});
+                    }
+                }
+            }
+
+            function stopObservers() {
+                resizeObserver.disconnect();
+                mutationObserver.disconnect();
+                transitionListeners?.abort();
+                if (frame !== undefined) cancelAnimationFrame(frame);
+            }
+
+            // CSS transforms change the visual bounds without notifying the ResizeObserver.
+            resizeObserver.observe(svg);
+            observeAncestors();
+            svg._stopLayoutObservers = stopObservers;
+            svg._updateTextScale = scheduleLayout;
+            scheduleLayout();
             """.formatted(viewBoxWidth, height + 3 * fontSize));
     }
 
     /**
-     * Wires the crosshair to the pointer, the same way for a mouse, a pen and a
-     * finger.
-     *
-     * <p>The page has to stay scrollable through the chart: on a phone a chart is
-     * often most of the screen, and a finger that lands on it to scroll the page
-     * must scroll the page. So the chart claims only horizontal movement
-     * ({@code touch-action: pan-y}) and nothing calls {@code preventDefault}. A
-     * vertical swipe is the browser's — it scrolls and cancels the pointer — and a
-     * horizontal drag, a tap, a click and a hover are the crosshair's.
-     *
-     * <p>The browser reports the position in two events. A tap or a click is a
-     * choice and goes to the server at once. Movement — a hover, a drag along the
-     * curve — is debounced, and from a finger it is only reported once it is
-     * clearly sideways: the first pixels of what becomes a scroll would otherwise
-     * show a reading the user never asked for.
-     *
-     * <p>Set up once per element: the client side checks a flag, and the server
-     * side listeners are registered the first time only, so a chart that is
-     * detached and attached again does not report everything twice.
+     * Shares pointer handling between the crosshair and selection. Native
+     * vertical panning may cancel a gesture. A selection starts only after
+     * horizontal intent is clear, and its intermediate updates stay local.
      */
-    private void setupCrosshairEvents() {
+    private void setupPointerEvents() {
         getElement().getStyle().set("touch-action", "pan-y");
         getElement().executeJs("""
             const svg = this;
-            if (svg.__svgvisCrosshair) return;
-            svg.__svgvisCrosshair = true;
+            if (svg._resetRangeSelection) return;
             const viewBoxWidth = $0;
-            const SIDEWAYS = 10;
-            let touch = null;
+            const plotTop = $1;
+            const plotHeight = $2;
+            const dragThreshold = 10;
+            let gesture = null;
+            let suppressClick = false;
 
             function relPos(event) {
                 const rect = svg.getBoundingClientRect();
-                return Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+                return rect.width > 0
+                    ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+                    : 0;
             }
-            function show(pos) {
+
+            function crosshair(name, pos) {
+                if (!svg.hasAttribute('data-crosshair')) return;
                 const line = svg.querySelector('line.sparkline-crosshair');
-                if (!line) return;
-                const x = pos * viewBoxWidth;
-                line.setAttribute('x1', x);
-                line.setAttribute('x2', x);
-                line.setAttribute('visibility', 'visible');
-            }
-            function report(name, pos) {
+                if (line) {
+                    const x = pos * viewBoxWidth;
+                    line.setAttribute('x1', x);
+                    line.setAttribute('x2', x);
+                    line.setAttribute('visibility', 'visible');
+                }
                 svg.dispatchEvent(new CustomEvent(name, {detail: pos}));
             }
 
-            svg.addEventListener('pointerdown', event => {
-                if (event.pointerType !== 'mouse') {
-                    touch = {x: event.clientX, y: event.clientY, sideways: false};
+            function band() {
+                return svg.querySelector('rect.sparkline-range-selection');
+            }
+
+            function selection(from, to, buckets) {
+                const left = Math.min(from, to);
+                const right = Math.max(from, to);
+                const epsilon = 1e-12;
+                let startX = left;
+                let endX = right;
+                let shortestLeft = Infinity;
+                let shortestRight = Infinity;
+                for (let i = 0; i < buckets.length; i += 2) {
+                    const start = buckets[i];
+                    const end = buckets[i + 1];
+                    const width = end - start;
+                    if (left >= start - epsilon && left < end - epsilon && width < shortestLeft) {
+                        startX = start;
+                        shortestLeft = width;
+                    }
+                    if (right > start + epsilon && right <= end + epsilon && width < shortestRight) {
+                        endX = end;
+                        shortestRight = width;
+                    }
                 }
+                return {startX, endX};
+            }
+
+            function showSelection(start, end) {
+                let rect = band();
+                if (!rect) {
+                    rect = document.createElementNS(svg.namespaceURI, 'rect');
+                    rect.setAttribute('class', 'sparkline-range-selection');
+                    rect.setAttribute('y', plotTop);
+                    rect.setAttribute('height', plotHeight);
+                    rect.setAttribute('fill', 'currentColor');
+                    rect.setAttribute('fill-opacity', '0.18');
+                    rect.setAttribute('pointer-events', 'none');
+                    svg.appendChild(rect);
+                }
+                rect.setAttribute('x', Math.min(start, end) * viewBoxWidth);
+                rect.setAttribute('width', Math.abs(end - start) * viewBoxWidth);
+            }
+
+            function cancelGesture() {
+                if (!gesture) return;
+                const {id, mode} = gesture;
+                gesture = null;
+                if (mode === 'range') band()?.remove();
+                if (svg.hasPointerCapture(id)) svg.releasePointerCapture(id);
+                suppressClick = true;
+            }
+
+            svg._resetRangeSelection = () => {
+                if (gesture?.selectable) cancelGesture();
+                band()?.remove();
+            };
+
+            svg.addEventListener('pointerdown', event => {
+                if (!event.isPrimary || event.button !== 0) return;
+                suppressClick = false;
+                const selectable = svg.hasAttribute('data-range-selection');
+                if (!selectable && (event.pointerType === 'mouse' || !svg.hasAttribute('data-crosshair'))) return;
+                const boundaries = selectable ? svg.getAttribute('data-range-buckets') : null;
+                gesture = {id: event.pointerId, x: event.clientX, y: event.clientY,
+                    start: relPos(event), selectable, mode: 'pending',
+                    buckets: boundaries ? boundaries.split(',').map(Number) : []};
             });
+
             svg.addEventListener('pointermove', event => {
-                if (event.pointerType !== 'mouse') {
-                    if (!touch) return;
-                    if (!touch.sideways) {
-                        const dx = Math.abs(event.clientX - touch.x);
-                        const dy = Math.abs(event.clientY - touch.y);
-                        if (dx < SIDEWAYS || dx < dy) return;
-                        touch.sideways = true;
+                if (!event.isPrimary) return;
+                if (!gesture) {
+                    if (event.pointerType === 'mouse') crosshair('svgvis-crosshair-move', relPos(event));
+                    return;
+                }
+                if (event.pointerId !== gesture.id || gesture.mode === 'vertical') return;
+                if (gesture.mode === 'pending') {
+                    const dx = Math.abs(event.clientX - gesture.x);
+                    const dy = Math.abs(event.clientY - gesture.y);
+                    if (event.pointerType !== 'mouse' && dy >= dragThreshold && dy > dx) {
+                        gesture.mode = 'vertical';
+                        suppressClick = true;
+                        return;
+                    }
+                    if (dx < dragThreshold || dx < dy) return;
+                    gesture.mode = gesture.selectable ? 'range' : 'crosshair';
+                    if (gesture.mode === 'range') {
+                        if (svg.isConnected) svg.setPointerCapture(event.pointerId);
+                        svg.querySelector('line.sparkline-crosshair')?.setAttribute('visibility', 'hidden');
                     }
                 }
                 const pos = relPos(event);
-                show(pos);
-                report('svgvis-crosshair-move', pos);
+                if (gesture.mode === 'range') {
+                    const range = selection(gesture.start, pos, gesture.buckets);
+                    showSelection(range.startX, range.endX);
+                } else {
+                    crosshair('svgvis-crosshair-move', pos);
+                }
             });
-            const lift = () => { touch = null; };
-            svg.addEventListener('pointerup', lift);
-            svg.addEventListener('pointercancel', lift);
-            svg.addEventListener('click', event => {
-                const pos = relPos(event);
-                show(pos);
-                report('svgvis-crosshair-pick', pos);
-            });
-            """, viewBoxWidth);
 
-        if (crosshairEventsRegistered) {
+            svg.addEventListener('pointerup', event => {
+                if (event.pointerId !== gesture?.id) return;
+                const {start, mode, buckets} = gesture;
+                gesture = null;
+                if (mode !== 'range') return;
+                suppressClick = true;
+                const pos = relPos(event);
+                if (pos === start) {
+                    band()?.remove();
+                    return;
+                }
+                const range = selection(start, pos, buckets);
+                showSelection(range.startX, range.endX);
+                svg.dispatchEvent(new CustomEvent('svgvis-range-select', {detail: range}));
+            });
+
+            function cancelPointer(event) {
+                if (event.pointerId === gesture?.id) cancelGesture();
+            }
+            svg.addEventListener('pointercancel', cancelPointer);
+            svg.addEventListener('lostpointercapture', cancelPointer);
+            svg.addEventListener('pointerleave', event => {
+                if (!svg.hasPointerCapture(event.pointerId)) cancelPointer(event);
+            });
+
+            svg.addEventListener('click', event => {
+                if (suppressClick) {
+                    suppressClick = false;
+                    return;
+                }
+                const rect = band();
+                if (rect) {
+                    rect.remove();
+                    svg.dispatchEvent(new CustomEvent('svgvis-range-clear'));
+                }
+                crosshair('svgvis-crosshair-pick', relPos(event));
+            });
+            """, viewBoxWidth, fontSize, height);
+
+        if (pointerEventsRegistered) {
             return;
         }
-        crosshairEventsRegistered = true;
+        pointerEventsRegistered = true;
         getElement().addEventListener("svgvis-crosshair-move", this::crosshairEvent)
                 .debounce(300).addEventData("event.detail");
         getElement().addEventListener("svgvis-crosshair-pick", this::crosshairEvent)
                 .addEventData("event.detail");
+        getElement().addEventListener("svgvis-range-select", event -> {
+            double start = event.getEventData().path("event.detail.startX").asDouble(Double.NaN);
+            double end = event.getEventData().path("event.detail.endX").asDouble(Double.NaN);
+            if (rangeSelectionListener != null && 0 <= start && start < end && end <= 1) {
+                rangeSelectionListener.accept(new RangeSelection(start, end));
+            }
+        }).addEventData("event.detail.startX").addEventData("event.detail.endX");
+        getElement().addEventListener("svgvis-range-clear", event -> {
+            if (rangeSelectionListener != null && rangeSelectionClearListener != null) {
+                rangeSelectionClearListener.run();
+            }
+        });
     }
 
     private void crosshairEvent(DomEvent event) {
@@ -750,25 +1195,42 @@ public class SvgSparkLine extends VSvg {
     public void draw() {
         dirty = false;
         getElement().removeAllChildren();
+        getElement().removeAttribute("data-range-buckets");
+        if (rangeSelectionListener != null) {
+            getElement().executeJs("this._resetRangeSelection?.()");
+        }
 
-        if (dataPoints.isEmpty() && additionalSeries.stream().allMatch(series -> series.data().isEmpty())) {
+        drawnTimeAxis = null;
+        boolean hasTimeRange = timeRange && fixedXMin < fixedXMax;
+        if (dataPoints.isEmpty() && additionalSeries.stream()
+                .noneMatch(series -> !series.data().isEmpty() && (hasTimeRange || series instanceof DataSeries))) {
             return;
         }
+
+        TimeAxis requested = hasTimeRange ? new TimeAxis(fixedXMin, fixedXMax) : null;
+        TimeAxis axis = requested == null ? null : includeEdgeBuckets(requested);
+        drawnTimeAxis = axis;
+        // Line input was normalised against the requested bounds when it was supplied.
+        double lineLeft = axis == null ? 0 : axis.fraction(requested.start()) * viewBoxWidth;
+        double lineWidth = axis == null ? viewBoxWidth : requested.span() / axis.span() * viewBoxWidth;
+        DoubleUnaryOperator lineX = x -> lineLeft + x * lineWidth;
 
         Color axesColor = labelColor != null ? labelColor : lineColor;
 
         // Gaps come from the data as it is: a downsampler's points are unevenly spaced
         List<double[]> primaryGaps = showGaps ? gapsIn(dataPoints) : List.of();
-        List<List<double[]>> seriesGaps = new ArrayList<>();
-        for (DataSeries series : additionalSeries) {
-            seriesGaps.add(showGaps ? gapsIn(series.data()) : List.of());
-        }
-
         List<DataPoint> smoothedPrimary = smooth(dataPoints);
-        List<DataSeries> smoothedSeries = new ArrayList<>();
-        for (DataSeries series : additionalSeries) {
-            smoothedSeries.add(new DataSeries(smooth(series.data()), series.color(), series.ownScale(),
-                    series.unit(), series.lineStyle()));
+        List<Series> seriesToDraw = new ArrayList<>();
+        List<List<double[]>> seriesGaps = new ArrayList<>();
+        for (Series series : additionalSeries) {
+            if (series instanceof DataSeries line) {
+                seriesGaps.add(showGaps ? gapsIn(line.data()) : List.of());
+                seriesToDraw.add(new DataSeries(smooth(line.data()), line.color(), line.ownScale(),
+                        line.unit(), line.lineStyle()));
+            } else {
+                seriesGaps.add(List.of());
+                seriesToDraw.add(series);
+            }
         }
 
         // Compute global min/max across primary and all additional series
@@ -778,8 +1240,16 @@ public class SvgSparkLine extends VSvg {
             if (dp.y() < min) min = dp.y();
             if (dp.y() > max) max = dp.y();
         }
-        for (DataSeries series : smoothedSeries) {
+        boolean sharedBars = false;
+        for (Series series : seriesToDraw) {
             if (series.ownScale()) {
+                continue;
+            }
+            if (series instanceof BarSeries bars) {
+                if (hasTimeRange && !bars.data().isEmpty()) {
+                    sharedBars = true;
+                    max = Math.max(max, visibleBarMax(bars, requested));
+                }
                 continue;
             }
             for (DataPoint dp : series.data()) {
@@ -794,6 +1264,10 @@ public class SvgSparkLine extends VSvg {
             if (ref.value() > max) max = ref.value();
         }
 
+        if (sharedBars) {
+            min = 0;
+            max = barScaleMax(max);
+        }
         boolean hasSharedScale = min <= max;
         if (!hasSharedScale) {
             min = 0;
@@ -803,7 +1277,7 @@ public class SvgSparkLine extends VSvg {
         // Add a small padding when everything coincides on a single y value
         // (e.g. perfectly flat data and a reference line at the same value),
         // avoiding a division by zero below and centering the flat line.
-        if (max - min < 1e-9) {
+        if (!sharedBars && max - min < 1e-9) {
             double padding = max == 0 ? 1.0 : Math.abs(max) * 0.05;
             min -= padding;
             max += padding;
@@ -827,41 +1301,57 @@ public class SvgSparkLine extends VSvg {
         getElement().appendChild(minLine);
         getElement().appendChild(maxLine);
 
-        if (timeRange && fixedXMin < fixedXMax) {
-            if (dayGridZone != null) {
-                appendDayGrid(axesColor);
-            }
-            appendVerticalMarkers(axesColor);
+        if (hasTimeRange && dayGridZone != null) {
+            appendDayGrid(axis, axesColor);
         }
 
-        // Draw additional series first (so primary is on top)
-        final double finalMin = min;
-        final double finalMax = max;
         List<OwnScale> ownScales = new ArrayList<>();
-        for (int i = 0; i < smoothedSeries.size(); i++) {
-            DataSeries series = smoothedSeries.get(i);
-            if (series.data().isEmpty()) {
+        double[][] ownRanges = new double[seriesToDraw.size()][];
+        StringJoiner selectionBuckets = new StringJoiner(",");
+        // Draw bars before lines. Collect the right-hand labels in insertion order.
+        for (int i = 0; i < seriesToDraw.size(); i++) {
+            Series series = seriesToDraw.get(i);
+            if (series.data().isEmpty() || (series instanceof BarSeries && !hasTimeRange)) {
                 continue;
             }
-            // Numbered from 2, the primary series being the first, for page CSS to tell them apart
-            String numbered = "sparkline-series-" + (i + 2);
             if (series.ownScale()) {
-                double[] range = range(series.data());
-                appendLine(series.data(), seriesGaps.get(i), series.color(), series.lineStyle(), range[0], range[1],
-                        "sparkline-series", numbered);
+                double[] range = series instanceof BarSeries bars
+                        ? new double[]{0, barScaleMax(visibleBarMax(bars, requested))} : range(series.data());
+                ownRanges[i] = range;
                 ownScales.add(new OwnScale(series, range, i + 2));
-            } else {
-                appendLine(series.data(), seriesGaps.get(i), series.color(), series.lineStyle(), finalMin, finalMax,
-                        "sparkline-series", numbered);
+            }
+            if (series instanceof BarSeries bars) {
+                appendBars(bars, requested, axis, ownRanges[i] == null ? max : ownRanges[i][1], i + 2,
+                        selectionBuckets);
+            }
+        }
+
+        if (hasTimeRange) {
+            appendVerticalMarkers(axis, axesColor);
+        }
+        if (selectionBuckets.length() > 0) {
+            getElement().setAttribute("data-range-buckets", selectionBuckets.toString());
+        }
+
+        // Draw additional lines first so the primary line is on top.
+        for (int i = 0; i < seriesToDraw.size(); i++) {
+            if (seriesToDraw.get(i) instanceof DataSeries line && !line.data().isEmpty()) {
+                double[] ownRange = ownRanges[i];
+                appendLine(line.data(), seriesGaps.get(i), lineX, line.color(), line.lineStyle(),
+                        ownRange == null ? min : ownRange[0], ownRange == null ? max : ownRange[1],
+                        "sparkline-series", "sparkline-series-" + (i + 2));
             }
         }
 
         // Draw primary series
-        appendLine(smoothedPrimary, primaryGaps, lineColor, lineStyle, min, max, "sparkline-line");
+        appendLine(smoothedPrimary, primaryGaps, lineX, lineColor, lineStyle, min, max, "sparkline-line");
 
         // Draw reference lines on top of the data, with a faint default color
         for (ReferenceLine ref : referenceLines) {
-            double y = height - (ref.value() - finalMin) / (finalMax - finalMin) * height + fontSize;
+            if (ref.value() < min) {
+                continue;
+            }
+            double y = height - (ref.value() - min) / (max - min) * height + fontSize;
             LineElement refLine = stroked(new LineElement()
                     .from(0, round(y))
                     .to(viewBoxWidth, round(y)), ref.color() != null ? ref.color() : lineColor)
@@ -904,14 +1394,14 @@ public class SvgSparkLine extends VSvg {
         }
 
         if (timeScaleStart != null) {
-            TextElement startLabel = axisLabel(filled(new TextElement(0, height + 3 * fontSize, timeScaleStart)
+            TextElement startLabel = axisLabel(filled(new TextElement(lineLeft, height + 3 * fontSize, timeScaleStart)
                     .fontSize(fontSize)
                     .textAnchor(TextElement.TextAnchor.START), axesColor));
             startLabel.getClassList().add("sparkline-time-label");
             getElement().appendChild(startLabel);
         }
         if (timeScaleEnd != null) {
-            TextElement endLabel = axisLabel(filled(new TextElement(viewBoxWidth, height + 3 * fontSize, timeScaleEnd)
+            TextElement endLabel = axisLabel(filled(new TextElement(lineLeft + lineWidth, height + 3 * fontSize, timeScaleEnd)
                     .fontSize(fontSize)
                     .textAnchor(TextElement.TextAnchor.END), axesColor));
             endLabel.getClassList().add("sparkline-time-label");
@@ -927,7 +1417,7 @@ public class SvgSparkLine extends VSvg {
             getElement().appendChild(crosshairLine);
         }
 
-        getElement().executeJs("if(this._updateTextScale) requestAnimationFrame(this._updateTextScale)");
+        getElement().executeJs("this._updateTextScale?.()");
 
         // Clear data after drawing - SVG elements are already created,
         // data is no longer needed and would only consume session memory.
@@ -939,12 +1429,12 @@ public class SvgSparkLine extends VSvg {
         }
     }
 
-    private void appendVerticalMarkers(Color axesColor) {
+    private void appendVerticalMarkers(TimeAxis axis, Color axesColor) {
         for (VerticalMarker marker : verticalMarkers) {
-            if (marker.epochMillis() < fixedXMin || marker.epochMillis() > fixedXMax) {
+            if (marker.epochMillis() < axis.start() || marker.epochMillis() > axis.end()) {
                 continue;
             }
-            double x = timeX(marker.epochMillis());
+            double x = axis.fraction(marker.epochMillis()) * viewBoxWidth;
             Color color = marker.color() != null ? marker.color() : axesColor;
             appendVerticalLine(x, color, "sparkline-marker");
             if (marker.label() != null) {
@@ -958,19 +1448,19 @@ public class SvgSparkLine extends VSvg {
         }
     }
 
-    private void appendDayGrid(Color axesColor) {
-        LocalDate day = Instant.ofEpochMilli(fixedXMin.longValue()).atZone(dayGridZone).toLocalDate();
+    private void appendDayGrid(TimeAxis axis, Color axesColor) {
+        LocalDate day = Instant.ofEpochMilli((long) Math.floor(axis.start())).atZone(dayGridZone).toLocalDate();
         long midnight = midnightMillis(day);
-        while (midnight < fixedXMax) {
+        while (midnight < axis.end()) {
             LocalDate nextDay = day.plusDays(1);
             long nextMidnight = midnightMillis(nextDay);
             // A zone transition can skip an entire date.
             if (nextMidnight > midnight) {
-                if (midnight > fixedXMin) {
-                    appendVerticalLine(timeX(midnight), axesColor, "sparkline-day");
+                if (midnight > axis.start()) {
+                    appendVerticalLine(axis.fraction(midnight) * viewBoxWidth, axesColor, "sparkline-day");
                 }
-                double left = timeX(Math.max(midnight, fixedXMin));
-                double right = timeX(Math.min(nextMidnight, fixedXMax));
+                double left = axis.fraction(Math.max(midnight, axis.start())) * viewBoxWidth;
+                double right = axis.fraction(Math.min(nextMidnight, axis.end())) * viewBoxWidth;
                 String weekday = day.getDayOfWeek().getDisplayName(TextStyle.SHORT, dayGridLocale);
                 TextElement label = axisLabel(filled(new TextElement(round((left + right) / 2),
                         height + 3 * fontSize, weekday).fontSize(fontSize)
@@ -987,10 +1477,6 @@ public class SvgSparkLine extends VSvg {
 
     private long midnightMillis(LocalDate day) {
         return day.atStartOfDay(dayGridZone).toInstant().toEpochMilli();
-    }
-
-    private double timeX(double epochMillis) {
-        return (epochMillis - fixedXMin) / (fixedXMax - fixedXMin) * viewBoxWidth;
     }
 
     private void appendVerticalLine(double x, Color color, String className) {
@@ -1010,7 +1496,7 @@ public class SvgSparkLine extends VSvg {
     private void appendScaleLabels(double x, TextElement.TextAnchor anchor, double min, double max,
                                    String unit, Color color, String className) {
         String suffix = unit != null ? unit : "";
-        double[][] positions = {{height + 2 * fontSize - 2, min}, {fontSize - 2, max}};
+        double[][] positions = {{height + 2 * fontSize - 1, min}, {fontSize - 3, max}};
         for (double[] position : positions) {
             // Locale.ROOT: the JVM's default locale is the server's, not the viewer's
             TextElement label = axisLabel(filled(new TextElement(x, position[0],
@@ -1032,7 +1518,7 @@ public class SvgSparkLine extends VSvg {
         return SparkLineGeometry.gaps(xs);
     }
 
-    private record OwnScale(DataSeries series, double[] range, int number) {
+    private record OwnScale(Series series, double[] range, int number) {
     }
 
     /**
@@ -1044,7 +1530,7 @@ public class SvgSparkLine extends VSvg {
         if (scales.isEmpty()) {
             return;
         }
-        double[] rows = {height + 2 * fontSize - 2, fontSize - 2};
+        double[] rows = {height + 2 * fontSize - 1, fontSize - 3};
         for (int row = 0; row < rows.length; row++) {
             TextElement text = axisLabel(new TextElement(viewBoxWidth, rows[row], "")
                     .fontSize(fontSize)
@@ -1086,22 +1572,103 @@ public class SvgSparkLine extends VSvg {
         return new double[]{min, max};
     }
 
+    private TimeAxis includeEdgeBuckets(TimeAxis requested) {
+        double start = requested.start();
+        double end = requested.end();
+        for (Series series : additionalSeries) {
+            if (series instanceof BarSeries bars) {
+                for (DataPoint point : bars.data()) {
+                    if (requested.overlaps(point.x(), bars.bucketMillis())) {
+                        start = Math.min(start, point.x());
+                        end = Math.max(end, point.x() + bars.bucketMillis());
+                    }
+                }
+            }
+        }
+        return start == requested.start() && end == requested.end() ? requested : new TimeAxis(start, end);
+    }
+
+    private double visibleBarMax(BarSeries series, TimeAxis requested) {
+        double max = 0;
+        for (DataPoint point : series.data()) {
+            if (Double.isFinite(point.y()) && requested.overlaps(point.x(), series.bucketMillis())) {
+                max = Math.max(max, point.y());
+            }
+        }
+        return max;
+    }
+
+    private double barScaleMax(double max) {
+        double upper = Math.max(minScaleMax, max);
+        return upper > 0 ? upper : 1;
+    }
+
+    private void appendBars(BarSeries series, TimeAxis requested, TimeAxis axis, double max, int number,
+                            StringJoiner selectionBuckets) {
+        double baseline = height + fontSize;
+        double bucketWidth = series.bucketMillis() / axis.span() * viewBoxWidth;
+        Map<Double, StringJoiner> paths = new LinkedHashMap<>();
+        for (int i = 0; i < series.data().size(); i++) {
+            DataPoint point = series.data().get(i);
+            if (!requested.overlaps(point.x(), series.bucketMillis())) {
+                continue;
+            }
+            double start = axis.fraction(point.x());
+            selectionBuckets.add(String.valueOf(start))
+                    .add(String.valueOf(axis.fraction(point.x() + series.bucketMillis())));
+            double opacity = series.opacities().isEmpty() ? 1 : series.opacities().get(i);
+            if (opacity == 0 || point.y() <= 0 || !Double.isFinite(point.y())) {
+                continue;
+            }
+            double top = baseline - point.y() / max * height;
+            paths.computeIfAbsent(opacity, ignored -> new StringJoiner(","))
+                    .add(String.valueOf(start * viewBoxWidth)).add(String.valueOf(top));
+        }
+        if (paths.isEmpty()) {
+            return;
+        }
+
+        SvgGraphicsElement group = filled(new SvgGraphicsElement("g"), series.color());
+        group.getClassList().add("sparkline-bars");
+        group.getClassList().add("sparkline-bars-" + number);
+        group.setAttribute("data-bucket-width", String.valueOf(bucketWidth));
+        group.setAttribute("data-bar-baseline", String.valueOf(baseline));
+        group.setAttribute("data-bar-style", series.style().name());
+        if (series.style() == BarStyle.OUTLINED) {
+            stroked(group, series.color()).strokeWidth(0.75);
+            group.setAttribute("fill-opacity", "0.2");
+        }
+        for (var entry : paths.entrySet()) {
+            PathElement path = new PathElement();
+            path.setAttribute("data-bar-points", entry.getValue().toString());
+            if (series.style() == BarStyle.OUTLINED) {
+                path.setAttribute("vector-effect", "non-scaling-stroke");
+            }
+            if (entry.getKey() != 1) {
+                path.setAttribute("opacity", String.valueOf(entry.getKey()));
+            }
+            group.appendChild(path);
+        }
+        getElement().appendChild(group);
+    }
+
     /**
      * Draws a series as one path through its points, a monotone curve or
      * straight segments, broken where the data has a gap. Gaps are bridged with a
      * faint dashed line: the curve does not pretend to know what happened there,
      * but the eye can still follow the series.
      */
-    private void appendLine(List<DataPoint> seriesData, List<double[]> gaps, Color color, LineStyle lineStyle,
+    private void appendLine(List<DataPoint> seriesData, List<double[]> gaps, DoubleUnaryOperator xPosition,
+                            Color color, LineStyle lineStyle,
                             double min, double max, String... classNames) {
         List<double[]> points = new ArrayList<>(seriesData.size());
         for (DataPoint dp : seriesData) {
-            double x = dp.x() * viewBoxWidth;
+            double x = xPosition.applyAsDouble(dp.x());
             double y = height - (dp.y() - min) / (max - min) * height + fontSize;
             points.add(new double[]{x, y});
         }
         List<double[]> screenGaps = gaps.stream()
-                .map(g -> new double[]{g[0] * viewBoxWidth, g[1] * viewBoxWidth}).toList();
+                .map(g -> new double[]{xPosition.applyAsDouble(g[0]), xPosition.applyAsDouble(g[1])}).toList();
         List<List<double[]>> runs = SparkLineGeometry.splitAtGaps(points, screenGaps);
         if (runs.isEmpty()) {
             return;
