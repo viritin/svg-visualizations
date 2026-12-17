@@ -3,12 +3,12 @@
     <parent>
         <groupId>in.virit.sb</groupId>
         <artifactId>viritin-addon-project-parent</artifactId>
-        <version>0.0.10</version>
+        <version>0.0.11</version>
         <relativePath />
     </parent>
     <groupId>in.virit</groupId>
     <artifactId>svg-visualizations</artifactId>
-    <version>1.2.1-SNAPSHOT</version>
+    <version>1.3.0-SNAPSHOT</version>
     <name>svg-vizualizations</name>
     <packaging>jar</packaging>
     <organization>
@@ -21,8 +21,8 @@
     </developers>
     <properties>
         <!-- The version used while developing/testing, update every once in a while -->
-        <vaadin.version>25.2.6</vaadin.version>
-        <spring.boot.version>4.1.1</spring.boot.version>
+        <vaadin.version>25.4.0</vaadin.version>
+        <spring.boot.version>4.2.0</spring.boot.version>
         <github.account>viritin</github.account>
         <github.project>svg-visualizations</github.project>
     </properties>
@@ -54,7 +54,7 @@
             <!-- Utilizes the optimized Element API for SVG namespace -->
             <groupId>in.virit</groupId>
             <artifactId>viritin</artifactId>
-            <version>3.8.1</version>
+            <version>3.10.0</version>
         </dependency>
         <dependency>
             <groupId>com.vaadin</groupId>
@@ -72,11 +72,10 @@
 
         <!-- These here are all optional, but probably handy for testing -->        
 
-                
         <dependency>
             <groupId>in.virit</groupId>
             <artifactId>mopo</artifactId>
-            <version>0.0.6</version>
+            <version>0.0.8</version>
             <scope>test</scope>
          </dependency>
 
