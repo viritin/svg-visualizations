@@ -405,9 +405,7 @@ public class SvgVisualizationsIT {
         Locator fluidSparkLine = page.locator("#fluid-sparkline");
         assertThat(fluidSparkLine).isVisible();
 
-        // Verify SVG path content is present
-        Locator svgPaths = basicSparkLine.locator("path, polyline, line");
-        assertThat(svgPaths.first()).isVisible();
+        assertThat(basicSparkLine.locator("path.sparkline-line")).isVisible();
     }
 
     @Test
@@ -459,9 +457,10 @@ public class SvgVisualizationsIT {
         Locator noSmoothingSparkLine = page.locator("#no-smoothing-sparkline");
         noSmoothingSparkLine.waitFor();
 
-        // Check for polyline (no smoothing mode uses polyline)
-        Locator polylines = noSmoothingSparkLine.locator("polyline");
-        assertThat(polylines.first()).isVisible();
+        Locator path = noSmoothingSparkLine.locator("path.sparkline-line");
+        assertThat(path).isVisible();
+        String pathData = path.getAttribute("d");
+        assertTrue(pathData.contains("L") && !pathData.contains("C"), "The path uses straight segments");
 
         // Check for dashed reference lines
         Locator lines = noSmoothingSparkLine.locator("line");
