@@ -39,7 +39,6 @@ public class SvgVisualizationsIT {
         browser = playwright.chromium()
                 .launch(new BrowserType.LaunchOptions()
                         .setHeadless(true)
-                        .setDevtools(true)
                 );
 
         page = browser.newPage();
